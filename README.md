@@ -149,11 +149,14 @@ Agent 直接执行会被显式拒绝（`EXECUTE` 上有一条 DENY），重复�
 ## MCP：把元模型编译成工具
 
 `POST /mcp` 提供 JSON-RPC 2.0 端点，支持 `initialize` / `tools/list` / `tools/call` / `ping`。
-工具全部由元模型生成，当前 **24 个**：
+工具全部由元模型生成，当前 **30 个**：
 
 - 7 个对象 × 2：`query_<type>` / `get_<type>`
+- 6 条关系：`related_<relation>`，正反双向自动判定
 - 5 个函数：`fn_<code>`
 - 5 个非补偿动作：`action_<code>`
+
+`query_<type>` 的 `filters` 不是自由 map：属性名、JSON 类型、枚举值（如 `criticality` 的 A/B/C）都编进了 JSON Schema，模型能直接看到值域。
 
 ```bash
 # 列出工具
@@ -177,15 +180,17 @@ powershell -ExecutionPolicy Bypass -File scripts/mcp-agent-demo.ps1
 
 它依次执行：找站点 → 找该站 A 类设备 → 问超期天数 → 提议建单 → 尝试直接执行（被 403 拒绝）。
 
-**限制**：这是最小实现，不支持 SSE 流式传输、resources、prompts、sampling；生产环境建议换 Spring AI 的 MCP starter。另外这里**没有接大模型**，脚本是固定策略的 Agent，用来验证工具契约与权限边界，不是智能体本身。
+**限制**：这是最小实现，不支持 SSE 流式传输、resources、prompts、sampling；生产环境建议换 Spring AI 的 MCP starter。脚本 Agent 是固定策略的，用来验证工具契约与权限边界；真正的模型见下一节。
 
 ## 接入 DeepSeek（OpenAI 兼容）
 
 **关键点**：DeepSeek 不是 MCP 客户端，不能让它直连 `/mcp`。正确做法是在应用内做 function-calling 循环：
 
 ```
-问题 → 模型（带 24 个本体工具）→ 返回 tool_calls → 我们执行 → 结果回填 → 模型 → 回答
+问题 → 模型（带 30 个本体工具）→ 返回 tool_calls → 我们执行 → 结果回填 → 模型 → 回答
 ```
+
+系统提示词不是写死的一段话：启动时从元模型生成【业务词汇表】（对象、属性、枚举、函数），让模型理解「超期」「关键度 A」这些业务词，而不是只认识接口名。
 
 配置（密钥只走环境变量，不写进仓库）：
 

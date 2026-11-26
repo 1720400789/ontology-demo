@@ -3,7 +3,10 @@ package cn.zj.ontology.mcp;
 import cn.zj.ontology.runtime.action.ActionGateway;
 import cn.zj.ontology.runtime.function.FunctionEngine;
 import cn.zj.ontology.runtime.query.AuthorizedObjectService;
+import cn.zj.ontology.runtime.query.RelationQueryService;
 import cn.zj.ontology.runtime.security.Actor;
+import cn.zj.ontology.runtime.security.ForbiddenException;
+import cn.zj.ontology.runtime.security.PermissionService;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
@@ -20,6 +23,7 @@ import java.util.stream.Collectors;
  * 由元模型生成工具集：
  * <ul>
  *   <li>每个对象类型 → query_xxx / get_xxx</li>
+ *   <li>每条关系 → related_xxx（正反双向）</li>
  *   <li>每个已发布函数 → fn_xxx</li>
  *   <li>每个已发布动作（补偿动作除外）→ action_xxx</li>
  * </ul>
@@ -30,14 +34,19 @@ public class OntologyToolRegistry {
 
     private final JdbcTemplate jdbc;
     private final AuthorizedObjectService objects;
+    private final RelationQueryService relations;
+    private final PermissionService permissions;
     private final FunctionEngine functions;
     private final ActionGateway actions;
     private final ObjectMapper json = JsonMapper.builder().build();
 
     public OntologyToolRegistry(JdbcTemplate jdbc, AuthorizedObjectService objects,
+                                RelationQueryService relations, PermissionService permissions,
                                 FunctionEngine functions, ActionGateway actions) {
         this.jdbc = jdbc;
         this.objects = objects;
+        this.relations = relations;
+        this.permissions = permissions;
         this.functions = functions;
         this.actions = actions;
     }
@@ -56,10 +65,15 @@ public class OntologyToolRegistry {
                         """,
                 (rs, i) -> new ObjectType(rs.getString(1), rs.getString(2)), domain);
 
+        Map<String, List<PropertyRow>> propertiesByType = loadProperties(domain);
+
         for (ObjectType type : objectTypes) {
-            tools.add(queryTool(domain, type.code(), type.name()));
+            List<PropertyRow> properties = propertiesByType.getOrDefault(type.code(), List.of());
+            tools.add(queryTool(domain, type.code(), type.name(), properties));
             tools.add(getTool(domain, type.code(), type.name()));
         }
+
+        tools.addAll(relationTools(domain));
 
         record FunctionRow(String code, String name, String description, String inputSchema) {
         }
@@ -116,24 +130,44 @@ public class OntologyToolRegistry {
         return tools;
     }
 
-    private ToolDefinition queryTool(String domain, String code, String name) {
-        Map<String, Object> schema = Map.of(
-                "type", "object",
-                "properties", Map.of(
-                        "filters", Map.of("type", "object", "description", "按属性等值过滤，如 {\"criticality\":\"A\"}"),
-                        "fields", Map.of("type", "string", "description", "逗号分隔的属性列表"),
-                        "limit", Map.of("type", "integer", "description", "最多返回条数，默认 20")));
+    // ------------------------------------------------------------------ tools
+
+    private ToolDefinition queryTool(String domain, String code, String name,
+                                     List<PropertyRow> properties) {
+        Map<String, Object> filterProperties = new LinkedHashMap<>();
+        List<String> propertyCodes = new ArrayList<>();
+        for (PropertyRow property : properties) {
+            propertyCodes.add(property.code());
+            filterProperties.put(property.code(), propertySchema(property));
+        }
+
+        Map<String, Object> filtersSchema = new LinkedHashMap<>();
+        filtersSchema.put("type", "object");
+        filtersSchema.put("description", "按属性等值过滤，属性名见 properties");
+        filtersSchema.put("properties", filterProperties);
+        filtersSchema.put("additionalProperties", false);
+
+        Map<String, Object> schemaProperties = new LinkedHashMap<>();
+        schemaProperties.put("filters", filtersSchema);
+        schemaProperties.put("fields", Map.of("type", "string",
+                "description", "逗号分隔的属性列表，可选值：" + String.join(", ", propertyCodes)));
+        schemaProperties.put("limit", Map.of("type", "integer", "description", "最多返回条数，默认 20"));
+
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("type", "object");
+        schema.put("properties", schemaProperties);
+
         return new ToolDefinition("query_" + snake(code),
-                "查询" + name + "列表。只返回当前调用者有权看到的数据。",
+                "查询" + name + "列表。可按属性过滤；只返回当前调用者有权看到的数据。",
                 schema,
                 (args, actor) -> {
-                    Map<String, String> filters = new LinkedHashMap<>();
+                    Map<String, String> filterValues = new LinkedHashMap<>();
                     if (args.get("filters") instanceof Map<?, ?> raw) {
-                        raw.forEach((k, v) -> filters.put(String.valueOf(k), String.valueOf(v)));
+                        raw.forEach((k, v) -> filterValues.put(String.valueOf(k), String.valueOf(v)));
                     }
                     Integer limit = args.get("limit") instanceof Number n ? n.intValue() : 20;
                     String fields = args.get("fields") == null ? null : String.valueOf(args.get("fields"));
-                    return objects.list(actor, domain, code, filters, fields, limit, 0);
+                    return objects.list(actor, domain, code, filterValues, fields, limit, 0);
                 });
     }
 
@@ -146,6 +180,103 @@ public class OntologyToolRegistry {
                 "按主键查询单个" + name + "。",
                 schema,
                 (args, actor) -> objects.get(actor, domain, code, String.valueOf(args.get("id"))));
+    }
+
+    private List<ToolDefinition> relationTools(String domain) {
+        record RelationRow(String code, String name, String fromCode, String toCode, String cardinality) {
+        }
+        List<RelationRow> rows = jdbc.query("""
+                        select r.code, r.name, rf.code, rt.code, r.cardinality
+                        from ont_meta.relation_def r
+                        join ont_meta.domain d on d.id = r.domain_id
+                        join ont_meta.object_type rf on rf.id = r.from_object_type_id
+                        join ont_meta.object_type rt on rt.id = r.to_object_type_id
+                        where d.code = ? order by r.code
+                        """,
+                (rs, i) -> new RelationRow(rs.getString(1), rs.getString(2), rs.getString(3),
+                        rs.getString(4), rs.getString(5)),
+                domain);
+
+        List<ToolDefinition> tools = new ArrayList<>();
+        for (RelationRow relation : rows) {
+            Map<String, Object> schema = new LinkedHashMap<>();
+            schema.put("type", "object");
+            schema.put("required", List.of("startType", "id"));
+            Map<String, Object> properties = new LinkedHashMap<>();
+            properties.put("startType", Map.of(
+                    "type", "string",
+                    "enum", List.of(relation.fromCode(), relation.toCode()),
+                    "description", "从哪一端出发：" + relation.fromCode() + " ↔ " + relation.toCode()));
+            properties.put("id", Map.of("type", "string", "description", "起始对象主键"));
+            properties.put("limit", Map.of("type", "integer", "description", "最多返回条数，默认 50"));
+            schema.put("properties", properties);
+
+            String description = "按关系「" + relation.name() + "」遍历 " + relation.fromCode()
+                    + " ↔ " + relation.toCode() + "（" + relation.cardinality()
+                    + "）。正反方向自动判定，只返回有权读取的数据。";
+
+            tools.add(new ToolDefinition("related_" + snake(relation.code()),
+                    description, schema,
+                    (args, actor) -> {
+                        String startType = String.valueOf(args.get("startType"));
+                        PermissionService.Decision decision =
+                                permissions.check(domain, actor, startType, "READ");
+                        if (!decision.allowed()) {
+                            throw new ForbiddenException("无权读取 " + startType + "：" + decision.reason());
+                        }
+                        Integer limit = args.get("limit") instanceof Number n ? n.intValue() : 50;
+                        return relations.traverse(domain, startType,
+                                String.valueOf(args.get("id")), relation.code(), limit);
+                    }));
+        }
+        return tools;
+    }
+
+    // ------------------------------------------------------------------ schema
+
+    /** 把属性定义（类型、枚举、描述）编译成 JSON Schema，让模型看得见值域。 */
+    private Map<String, Object> propertySchema(PropertyRow property) {
+        String jsonType = switch (property.dataType().toUpperCase()) {
+            case "INT", "LONG" -> "integer";
+            case "DECIMAL" -> "number";
+            case "BOOLEAN" -> "boolean";
+            case "JSON" -> "object";
+            default -> "string";
+        };
+        Map<String, Object> schema = new LinkedHashMap<>();
+        schema.put("type", jsonType);
+
+        Map<String, Object> typeConfig = parse(property.typeConfig());
+        if (typeConfig.get("enum") instanceof List<?> values && !values.isEmpty()) {
+            schema.put("enum", values);
+        }
+        String description = property.name()
+                + (property.description() == null || property.description().isBlank()
+                ? "" : "：" + property.description());
+        schema.put("description", description);
+        return schema;
+    }
+
+    private Map<String, List<PropertyRow>> loadProperties(String domain) {
+        Map<String, List<PropertyRow>> byType = new LinkedHashMap<>();
+        jdbc.query("""
+                        select ot.code, p.code, p.name, p.data_type, p.type_config::text, p.description
+                        from ont_meta.object_type ot
+                        join ont_meta.domain d on d.id = ot.domain_id
+                        join ont_meta.object_type_version v
+                             on v.object_type_id = ot.id and v.status = 'PUBLISHED'
+                        join ont_meta.property_def p on p.object_type_version_id = v.id
+                        where d.code = ?
+                        order by ot.code, p.sort_order, p.code
+                        """,
+                rs -> {
+                    String typeCode = rs.getString(1);
+                    byType.computeIfAbsent(typeCode, k -> new ArrayList<>())
+                            .add(new PropertyRow(rs.getString(2), rs.getString(3), rs.getString(4),
+                                    rs.getString(5), rs.getString(6)));
+                },
+                domain);
+        return byType;
     }
 
     /** 动作工具把 targetId 和参数平铺成一个 schema，Agent 一次填完。 */
@@ -186,5 +317,9 @@ public class OntologyToolRegistry {
     @SuppressWarnings("unchecked")
     private Map<String, Object> parse(String text) {
         return text == null || text.isBlank() ? Map.of() : json.readValue(text, Map.class);
+    }
+
+    private record PropertyRow(String code, String name, String dataType, String typeConfig,
+                               String description) {
     }
 }

@@ -5,6 +5,7 @@ import cn.zj.ontology.mcp.ToolDefinition;
 import cn.zj.ontology.runtime.security.Actor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
@@ -28,8 +29,9 @@ public class AgentService {
     private static final Logger log = LoggerFactory.getLogger(AgentService.class);
 
     private static final int MAX_TOOL_RESULT_CHARS = 4000;
+    private static final int MAX_GLOSSARY_CHARS = 2500;
 
-    private static final String SYSTEM_PROMPT = """
+    private static final String RULES = """
             你是企业设备维保助手。必须遵守以下规则：
             1. 只能使用提供的工具获取业务数据，不得凭记忆或推测给出数字、日期、对象 id。
             2. 需要数据时先调用工具；工具返回空、报错或超时，如实说明，不得编造。
@@ -38,18 +40,21 @@ public class AgentService {
             4. 写操作只能调用 action_* 工具「提议」，不要声称已经执行；执行需要人工或主管审批。
             5. 回答用中文，给出依据：对象 id、调用的函数名、关键返回值。
             6. 不确定时追问，不要猜。
+            7. 业务术语以【业务词汇表】为准，不要自行解释；词汇表里没有的概念，说明本体未定义。
             """;
 
     private final OntologyToolRegistry registry;
     private final DeepSeekClient client;
     private final AgentProperties properties;
+    private final JdbcTemplate jdbc;
     private final ObjectMapper json = JsonMapper.builder().build();
 
     public AgentService(OntologyToolRegistry registry, DeepSeekClient client,
-                        AgentProperties properties) {
+                        AgentProperties properties, JdbcTemplate jdbc) {
         this.registry = registry;
         this.client = client;
         this.properties = properties;
+        this.jdbc = jdbc;
     }
 
     public Answer ask(Actor actor, String domain, String question) {
@@ -61,7 +66,7 @@ public class AgentService {
                 .collect(Collectors.toMap(ToolDefinition::name, Function.identity()));
 
         List<Map<String, Object>> messages = new ArrayList<>();
-        messages.add(Map.of("role", "system", "content", SYSTEM_PROMPT));
+        messages.add(Map.of("role", "system", "content", systemPrompt(domain)));
         messages.add(Map.of("role", "user", "content", question));
 
         List<Step> steps = new ArrayList<>();
@@ -115,7 +120,7 @@ public class AgentService {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("model", properties.model());
         payload.put("messages", List.of(
-                Map.of("role", "system", "content", SYSTEM_PROMPT),
+                Map.of("role", "system", "content", systemPrompt(domain)),
                 Map.of("role", "user", "content", question)));
         payload.put("tools", toOpenAiTools(tools));
         payload.put("tool_choice", "auto");
@@ -128,6 +133,84 @@ public class AgentService {
         view.put("toolNames", tools.stream().map(ToolDefinition::name).toList());
         view.put("payload", payload);
         return view;
+    }
+
+    /**
+     * 把本体的业务词汇编译进提示词：对象、属性、枚举、函数名。
+     * 让模型「懂业务词」，而不只是「会调接口」。超长时截断，避免吞掉上下文。
+     */
+    private String systemPrompt(String domain) {
+        return RULES + "\n\n" + glossary(domain);
+    }
+
+    private String glossary(String domain) {
+        StringBuilder sb = new StringBuilder("【业务词汇表（来自本体，回答时以此为准）】\n");
+
+        record PropertyRow(String objectCode, String objectName, String code, String name,
+                           String typeConfig, String description) {
+        }
+        List<PropertyRow> rows = jdbc.query("""
+                        select ot.code, ot.name, p.code, p.name, p.type_config::text, p.description
+                        from ont_meta.object_type ot
+                        join ont_meta.domain d on d.id = ot.domain_id
+                        join ont_meta.object_type_version v
+                             on v.object_type_id = ot.id and v.status = 'PUBLISHED'
+                        join ont_meta.property_def p on p.object_type_version_id = v.id
+                        where d.code = ?
+                        order by ot.code, p.sort_order, p.code
+                        """,
+                (rs, i) -> new PropertyRow(rs.getString(1), rs.getString(2), rs.getString(3),
+                        rs.getString(4), rs.getString(5), rs.getString(6)),
+                domain);
+
+        Map<String, String> objectNames = new LinkedHashMap<>();
+        Map<String, StringBuilder> propertiesByObject = new LinkedHashMap<>();
+        for (PropertyRow row : rows) {
+            objectNames.putIfAbsent(row.objectCode(), row.objectName());
+            StringBuilder props = propertiesByObject.computeIfAbsent(row.objectCode(), k -> new StringBuilder());
+            if (!props.isEmpty()) {
+                props.append("；");
+            }
+            props.append(row.code()).append(' ').append(row.name());
+            String enumValues = enumValues(row.typeConfig());
+            if (enumValues != null) {
+                props.append('[').append(enumValues).append(']');
+            }
+        }
+        for (Map.Entry<String, String> entry : objectNames.entrySet()) {
+            sb.append("- ").append(entry.getKey()).append(' ').append(entry.getValue()).append("：")
+                    .append(propertiesByObject.get(entry.getKey())).append('\n');
+        }
+
+        List<String> functionLines = jdbc.query("""
+                        select f.code, f.name from ont_meta.function_def f
+                        join ont_meta.domain d on d.id = f.domain_id
+                        where d.code = ? and f.status = 'PUBLISHED' order by f.code
+                        """,
+                (rs, i) -> rs.getString(1) + " " + rs.getString(2),
+                domain);
+        if (!functionLines.isEmpty()) {
+            sb.append("- 可用函数：").append(String.join("、", functionLines)).append('\n');
+        }
+
+        if (sb.length() > MAX_GLOSSARY_CHARS) {
+            return sb.substring(0, MAX_GLOSSARY_CHARS) + "\n…（词汇表已截断）";
+        }
+        return sb.toString();
+    }
+
+    @SuppressWarnings("unchecked")
+    private String enumValues(String typeConfig) {
+        Map<String, Object> config = parseMap(typeConfig);
+        if (config.get("enum") instanceof List<?> values && !values.isEmpty()) {
+            return values.stream().map(String::valueOf).collect(Collectors.joining("/"));
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> parseMap(String text) {
+        return text == null || text.isBlank() ? Map.of() : json.readValue(text, Map.class);
     }
 
     private ToolOutcome invoke(ToolDefinition tool, String name,
